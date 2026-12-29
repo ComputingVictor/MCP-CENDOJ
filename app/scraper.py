@@ -12,10 +12,34 @@ from app.models import JurisprudenciaResult, SearchResponse
 
 logger = logging.getLogger("cendoj_scraper")
 
+
+class CendojHttpError(RuntimeError):
+    """Error lanzado cuando el servidor del CENDOJ responde con un código HTTP de error."""
+
+    def __init__(self, status_code: int, url: str, message: Optional[str] = None):
+        self.status_code = status_code
+        self.url = url
+        if message is None:
+            if status_code == 403:
+                message = (
+                    f"CENDOJ devolvió HTTP 403 Forbidden al acceder a {url}. "
+                    "El servidor rechazó la petición (revisa el User-Agent, "
+                    "las cabeceras del navegador o un posible bloqueo temporal de IP)."
+                )
+            elif status_code == 0:
+                message = f"CENDOJ no devolvió una respuesta HTTP válida al acceder a {url}."
+            else:
+                message = f"CENDOJ devolvió HTTP {status_code} al acceder a {url}."
+        super().__init__(message)
+
+
 class CendojScraper:
     # CENDOJ's results widget is JS-driven and can take 15-30s on a cold load, so
     # the wait must be comfortably above real-world latency to avoid flaky timeouts.
     RESULTS_TIMEOUT_MS = 60000
+    # poderjudicial.es rejects HeadlessChrome and outdated Chrome (< 131) UAs with HTTP 403.
+    MIN_CHROME_MAJOR = 136
+    DEFAULT_ACCEPT_LANGUAGE = "es-ES,es;q=0.9,en;q=0.8"
 
     def __init__(self, headless: Optional[bool] = None):
         # Allow override from env variable CENDOJ_HEADLESS, defaulting to True if not set
@@ -24,13 +48,49 @@ class CendojScraper:
             self.headless = env_headless == "true"
         else:
             self.headless = headless
-            
+
         self.playwright = None
         self.browser = None
         self.context = None
         self.page = None
+        self.chrome_major = self.MIN_CHROME_MAJOR
+        self.user_agent = os.getenv("CENDOJ_USER_AGENT") or self._build_user_agent()
         self.base_url = "https://www.poderjudicial.es/search/indexAN.jsp"
         self._init_cache()
+
+    @classmethod
+    def _extract_chrome_major(cls, browser_version: Optional[str] = None) -> int:
+        if browser_version:
+            match = re.match(r"(\d+)", str(browser_version).strip())
+            if match:
+                return max(int(match.group(1)), cls.MIN_CHROME_MAJOR)
+        return cls.MIN_CHROME_MAJOR
+
+    @classmethod
+    def _build_user_agent(cls, browser_version: Optional[str] = None) -> str:
+        major = cls._extract_chrome_major(browser_version)
+        return (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            f"AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36"
+        )
+
+    def _build_httpx_headers(self) -> Dict[str, str]:
+        return {
+            "User-Agent": self.user_agent,
+            "Accept-Language": self.DEFAULT_ACCEPT_LANGUAGE,
+            "Sec-Ch-Ua": (
+                f'"Google Chrome";v="{self.chrome_major}", '
+                f'"Chromium";v="{self.chrome_major}", "Not_A Brand";v="24"'
+            ),
+            "Sec-Fetch-Mode": "navigate",
+        }
+
+    def _check_response(self, response: Any, url: str) -> None:
+        if response is None:
+            raise CendojHttpError(0, url)
+        if response.status >= 400:
+            logger.error(f"CENDOJ returned HTTP {response.status} for {url}")
+            raise CendojHttpError(response.status, url)
 
     def _init_cache(self):
         try:
@@ -101,20 +161,34 @@ class CendojScraper:
             headless=self.headless,
             args=["--disable-web-security", "--no-sandbox"]
         )
+        self.chrome_major = self._extract_chrome_major(self.browser.version)
+        self.user_agent = os.getenv("CENDOJ_USER_AGENT") or self._build_user_agent(self.browser.version)
         self.context = await self.browser.new_context(
             viewport={"width": 1280, "height": 1000},
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+            locale="es-ES",
+            user_agent=self.user_agent,
+            extra_http_headers={
+                "Accept-Language": self.DEFAULT_ACCEPT_LANGUAGE,
+            },
         )
         self.page = await self.context.new_page()
 
     async def close(self):
         logger.info("Closing Playwright scraper...")
-        if self.page:
-            await self.page.close()
-        if self.browser:
-            await self.browser.close()
-        if self.playwright:
-            await self.playwright.stop()
+        for attr, method in (
+            ("page", "close"),
+            ("context", "close"),
+            ("browser", "close"),
+            ("playwright", "stop"),
+        ):
+            resource = getattr(self, attr, None)
+            if resource is not None:
+                try:
+                    await getattr(resource, method)()
+                except Exception as e:
+                    logger.warning(f"Error closing Playwright {attr}: {e}")
+                finally:
+                    setattr(self, attr, None)
 
     async def _dismiss_modal(self):
         try:
@@ -153,7 +227,8 @@ class CendojScraper:
         page_num: int = 1
     ) -> SearchResponse:
         logger.info(f"Navigating to CENDOJ search form: {self.base_url}")
-        await self.page.goto(self.base_url)
+        response = await self.page.goto(self.base_url, wait_until="domcontentloaded")
+        self._check_response(response, self.base_url)
         await self.page.wait_for_load_state("networkidle")
         
         await self._dismiss_modal()
@@ -446,24 +521,32 @@ class CendojScraper:
         
         # Navigate to the PDF container URL first to resolve the real PDF location
         real_pdf_url = None
+        temp_page = None
         try:
             logger.info("Resolving real PDF URL from container page...")
             temp_page = await self.context.new_page()
-            await temp_page.goto(pdf_url, timeout=15000)
-            await temp_page.wait_for_load_state("networkidle")
-            
-            # Find direct PDF link or embedded object data attribute
-            real_pdf_el = temp_page.locator('object[data*="accessToPDF"], a[href*="accessToPDF"]')
-            if await real_pdf_el.count() > 0:
-                element = real_pdf_el.first
-                tag_name = await element.evaluate("el => el.tagName.toLowerCase()")
-                if tag_name == "object":
-                    real_pdf_url = await element.get_attribute("data")
-                else:
-                    real_pdf_url = await element.get_attribute("href")
-            await temp_page.close()
+            container_response = await temp_page.goto(pdf_url, wait_until="domcontentloaded", timeout=15000)
+            if container_response is not None and container_response.status >= 400:
+                logger.warning(f"Container page returned HTTP {container_response.status} for {pdf_url}")
+            else:
+                await temp_page.wait_for_load_state("networkidle")
+                # Find direct PDF link or embedded object data attribute
+                real_pdf_el = temp_page.locator('object[data*="accessToPDF"], a[href*="accessToPDF"]')
+                if await real_pdf_el.count() > 0:
+                    element = real_pdf_el.first
+                    tag_name = await element.evaluate("el => el.tagName.toLowerCase()")
+                    if tag_name == "object":
+                        real_pdf_url = await element.get_attribute("data")
+                    else:
+                        real_pdf_url = await element.get_attribute("href")
         except Exception as e:
             logger.warning(f"Failed resolving real PDF URL from page container: {e}")
+        finally:
+            if temp_page is not None:
+                try:
+                    await temp_page.close()
+                except Exception:
+                    pass
 
         # Resolve real PDF URL path
         if real_pdf_url:
@@ -476,6 +559,7 @@ class CendojScraper:
 
         # Download PDF bytes using Playwright page context
         pdf_bytes = None
+        temp_page = None
         try:
             logger.info(f"Downloading PDF bytes via Playwright navigation from: {real_pdf_url}...")
             temp_page = await self.context.new_page()
@@ -485,26 +569,30 @@ class CendojScraper:
             download_path = await download.path()
             with open(download_path, "rb") as f:
                 pdf_bytes = f.read()
-            await temp_page.close()
             logger.info("Downloaded PDF bytes via Playwright expect_download successfully.")
         except Exception as e:
             logger.warning(f"Playwright download failed: {e}. Trying httpx fallback...")
+        finally:
+            if temp_page is not None:
+                try:
+                    await temp_page.close()
+                except Exception:
+                    pass
 
         # Fallback to httpx using playwright session cookies
         if not pdf_bytes:
             try:
                 cookies = await self.context.cookies()
                 cookie_dict = {c['name']: c['value'] for c in cookies}
-                headers = {
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-                    "Accept-Language": "es-ES,es;q=0.9,en;q=0.8"
-                }
+                headers = self._build_httpx_headers()
                 async with httpx.AsyncClient(cookies=cookie_dict, headers=headers, follow_redirects=True, timeout=20.0) as client:
                     response = await client.get(real_pdf_url)
                     if response.status_code == 200:
                         pdf_bytes = response.content
                     else:
-                        raise Exception(f"HTTP error status: {response.status_code}")
+                        raise CendojHttpError(response.status_code, real_pdf_url)
+            except CendojHttpError:
+                raise
             except Exception as e:
                 logger.error(f"Fallback download also failed: {e}")
                 raise Exception(f"No se pudo descargar la sentencia: {e}")
