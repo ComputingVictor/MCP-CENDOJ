@@ -1,4 +1,4 @@
-FROM python:3.12-slim
+FROM python:3.12-slim-bookworm
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -13,9 +13,14 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# Install Python dependencies and Chromium with required OS libraries
+# Install base runtime libs required by Playwright's Node driver (libatomic.so.1)
+# before installing Python packages and Chromium with its OS dependencies.
 COPY requirements.txt .
-RUN DEBIAN_FRONTEND=noninteractive pip install --upgrade pip \
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        libatomic1 \
+        ca-certificates \
+    && pip install --upgrade pip \
     && pip install -r requirements.txt \
     && DEBIAN_FRONTEND=noninteractive playwright install --with-deps chromium \
     && chmod -R a+rX /ms-playwright \
