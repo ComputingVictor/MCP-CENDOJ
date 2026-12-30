@@ -13,25 +13,31 @@ Dado que el CENDOJ no dispone de una API pública y protege sus búsquedas con J
 
 *   **Buscador Automatizado (Playwright):** Automatiza la navegación, la aceptación del Aviso Legal, la simulación de escritura secuencial para activar el buscador y la selección de la sugerencia del CENDOJ para evitar las limitaciones de búsqueda.
 *   **API REST con FastAPI:**
-    *   `GET /api/status`: Verifica la salud y configuración del servicio.
+    *   `GET /healthz`: Health check ligero para balanceadores y Render.
+    *   `GET /api/status`: Verifica la salud, concurrencia activa y endpoints MCP del servicio.
     *   `GET /api/search`: Realiza búsquedas avanzadas con parámetros:
         *   `query`: Texto libre opcional.
-        *   `fecha_desde` / `fecha_hasta`: Rango de fechas (YYYY-MM-DD o DD/MM/AAAA).
-        *   `jurisdiccion`: Civil, Penal, Contencioso-Administrativo, Social, Militar.
+        *   `fecha_desde` / `fecha_hasta`: Rango de fechas (`YYYY-MM-DD` o `DD/MM/AAAA`).
+        *   `jurisdiccion`: `Civil`, `Penal`, `Contencioso-Administrativo` (o `Contencioso`), `Social`, `Militar`, `Especial`.
         *   `roj`: Identificador ROJ (ej. `STS 2849/2026`).
         *   `ecli`: Código ECLI (ej. `ES:TS:2026:2849`).
         *   `n_resolucion`: Número de resolución.
         *   `n_recurso`: Número de recurso.
         *   `ponente`: Nombre del magistrado ponente.
-        *   `norma`: Legislación o norma de interés.
-        *   `localizacion`: Lista de localizaciones o Comunidades Autónomas (ej. `Andalucía`, `Cataluña`, `Madrid`).
-    *   `GET /api/decision`: Resuelve el contenedor de documentos del CENDOJ, descarga el archivo PDF y extrae su texto plano en español.
+        *   `norma`: Legislación o norma de interés (usa el buscador de disposiciones del CENDOJ).
+        *   `localizacion`: Lista de Comunidades/Ciudades Autónomas (ej. `Andalucía`, `Cataluña`, `Madrid`, `Castilla y León`).
+        *   `page`: Número de página (1-indexed).
+    *   `GET /api/decision`: Resuelve el contenedor de documentos del CENDOJ, descarga el archivo PDF y extrae su texto plano (con caché SQLite).
+    *   `GET /api/decision/download`: Descarga el PDF original de la resolución.
+    *   `GET /api/decision/export`: Exporta la resolución con sus metadatos a un archivo Markdown.
 *   **Servidor MCP (Model Context Protocol):**
     *   Soporte para modo **Stdio** (para clientes locales de escritorio como Cursor y Claude Desktop).
-    *   Soporte para modo **SSE (Server-Sent Events)** montado de forma nativa en FastAPI bajo el prefijo `/mcp` (para clientes remotos o web).
+    *   Soporte para modo **Streamable HTTP** en `/mcp` (estándar remoto recomendado para producción en Render, modo stateless) y **SSE (Server-Sent Events)** en `/mcp/sse` para compatibilidad con clientes legacy.
     *   Herramientas expuestas:
-        *   `buscar_jurisprudencia`: Realiza búsquedas con todos los filtros detallados (query, roj, ecli, ponente, recurso, resolución, norma, etc.).
+        *   `buscar_jurisprudencia`: Realiza búsquedas con todos los filtros detallados (query, roj, ecli, ponente, recurso, resolución, norma, jurisdicción, localización, fechas, paginación).
         *   `obtener_texto_resolucion`: Descarga un PDF y extrae su texto completo.
+        *   `descargar_pdf_resolucion`: Descarga y guarda el PDF original.
+        *   `exportar_resolucion_markdown`: Exporta la sentencia y sus metadatos a Markdown.
 *   **Compatibilidad con Windows:** Parcheado para evitar problemas con la política del bucle de eventos (`NotImplementedError` en subprocess) en entornos Windows.
 
 ---
@@ -107,14 +113,66 @@ Si no deseas utilizar los scripts de automatización, puedes inicializar el proy
 
 El script `run.py` es el punto de entrada unificado:
 
-### 1. Ejecutar como API REST y Servidor SSE (FastAPI)
+### 1. Ejecutar como API REST y Servidor MCP Remoto (FastAPI)
 Para levantar el servidor web:
 ```powershell
 .venv\Scripts\python.exe run.py api
 ```
-El servidor se iniciará en **http://localhost:8000**.
+El servidor se iniciará en **http://localhost:8000** (o en el puerto definido por la variable `PORT`).
 *   **Documentación Interactiva (Swagger/OpenAPI):** Visita [http://localhost:8000/docs](http://localhost:8000/docs) para interactuar directamente con la API REST.
-*   **Endpoint de MCP SSE:** Accesible en [http://localhost:8000/mcp/sse](http://localhost:8000/mcp/sse).
+*   **Endpoint MCP Streamable HTTP (recomendado):** Accesible en [http://localhost:8000/mcp](http://localhost:8000/mcp).
+*   **Endpoint MCP SSE (legacy):** Accesible en [http://localhost:8000/mcp/sse](http://localhost:8000/mcp/sse).
+*   **Health Check:** Accesible en [http://localhost:8000/healthz](http://localhost:8000/healthz).
+
+---
+
+## Despliegue en Producción en Render
+
+El repositorio incluye un [`Dockerfile`](Dockerfile), [`.dockerignore`](.dockerignore) y un Blueprint [`render.yaml`](render.yaml) listos para desplegar el servidor MCP + API REST en **Render** con Playwright y Chromium preinstalados.
+
+### Despliegue rápido con Blueprint (`render.yaml`)
+
+1. En tu panel de [Render](https://dashboard.render.com/), pulsa **New + > Blueprint**.
+2. Conecta tu repositorio `MCP-CENDOJ` de GitHub.
+3. Render detectará automáticamente [`render.yaml`](render.yaml) y creará el servicio web Docker `mcp-cendoj` en la región `frankfurt` (UE) con health check en `/healthz`.
+4. *(Recomendado en producción)* Añade la variable de entorno **`CENDOJ_API_KEY`** en el panel de Render para proteger `/api/*` y `/mcp*` mediante `Authorization: Bearer <tu-clave>` o `X-API-Key: <tu-clave>`.
+5. Una vez desplegado, verifica el servicio abriendo `https://<tu-servicio>.onrender.com/api/status`.
+
+### Variables de entorno en producción
+
+| Variable | Por defecto | Descripción |
+|---|---|---|
+| `PORT` | `8000` (`10000` en Docker/Render) | Puerto HTTP donde escucha Uvicorn (inyectado automáticamente por Render). |
+| `CENDOJ_HEADLESS` | `true` | Ejecuta Chromium en modo headless. |
+| `CENDOJ_MAX_CONCURRENCY` | `2` (`1` en Docker/Render) | Límite de navegadores Chromium simultáneos. Usa `1` en Render **Starter** (512 MB RAM) y `2–3` en **Standard** (2 GB+ RAM). |
+| `CENDOJ_QUEUE_TIMEOUT_SECONDS` | `60` | Segundos máximos esperando un slot libre antes de responder HTTP `503`. |
+| `CENDOJ_DATA_DIR` | raíz del proyecto (`/tmp/cendoj` en Docker) | Carpeta para la caché SQLite, descargas y exportaciones. Si montas un Render Persistent Disk (p. ej. `/var/data/cendoj`), apunta esta variable allí para conservar la caché entre despliegues. |
+| `CENDOJ_API_KEY` | *(vacía)* | Si se define, exige autenticación Bearer / `X-API-Key` en `/api/*` y `/mcp*` (manteniendo públicos `/healthz` y `/api/status`). |
+| `CENDOJ_USER_AGENT` | *(automático)* | Permite sobreescribir el User-Agent dinámico de Chromium si fuera necesario. |
+| `CENDOJ_ALLOWED_HOSTS` | *(libre)* | Lista separada por comas de hosts permitidos para el servidor MCP. |
+| `CENDOJ_ALLOWED_ORIGINS` | `*` | Lista separada por comas de orígenes CORS permitidos. |
+
+### Conectar clientes MCP al servidor desplegado en Render
+
+*   **Streamable HTTP (recomendado — Claude, Cursor, VS Code, MCP Inspector):**
+    *   URL: `https://<tu-servicio>.onrender.com/mcp`
+    *   Cabecera opcional (si configuraste `CENDOJ_API_KEY`): `Authorization: Bearer <tu-clave>`
+*   **SSE (clientes legacy):**
+    *   URL: `https://<tu-servicio>.onrender.com/mcp/sse`
+
+Ejemplo de configuración para Cursor / clientes compatibles con Streamable HTTP:
+```json
+{
+  "mcpServers": {
+    "cendoj-jurisprudencia": {
+      "url": "https://<tu-servicio>.onrender.com/mcp",
+      "headers": {
+        "Authorization": "Bearer TU_CENDOJ_API_KEY"
+      }
+    }
+  }
+}
+```
 
 ### 2. Ejecutar como Servidor MCP Stdio (Consola/Entrada Estándar)
 Para iniciar el servidor MCP utilizando la entrada y salida estándar (ideal para integrar en herramientas de escritorio locales):
@@ -166,9 +224,9 @@ Esta guía muestra cómo puedes hablarle al asistente en lenguaje natural y conv
    * **Respuesta que recibes:** Un resumen de si los tribunales consideran la cocina como "lugar de trabajo" durante la jornada y qué requisitos exigen.
 
 2. **Investigar fallos en una zona geográfica específica**
-   * **Tu prompt en lenguaje natural:** *"Necesito ver sentencias recientes de aquí de Valladolid sobre despidos disciplinarios a empleados que se quedaron dormidos durante su turno de vigilancia."*
-   * **Cómo lo procesa la IA tras bambalinas:** Filtra por la sede de Valladolid (`localizacion: ["Valladolid"]`), busca los términos `"despido disciplinario"` y `"quedarse dormido"` o `"vigilante"` en la jurisdicción social, ordenando por fecha reciente.
-   * **Respuesta que recibes:** La lista de las últimas sentencias dictadas por el TSJ de Castilla y León en Valladolid sobre ese tema y si los despidos se declararon procedentes o improcedentes.
+   * **Tu prompt en lenguaje natural:** *"Necesito ver sentencias recientes de aquí de Castilla y León sobre despidos disciplinarios a empleados que se quedaron dormidos durante su turno de vigilancia."*
+   * **Cómo lo procesa la IA tras bambalinas:** Filtra por la Comunidad Autónoma (`localizacion: ["Castilla y León"]`), busca los términos `"despido disciplinario"` y `"vigilante"` en la jurisdicción `Social`, ordenando por fecha reciente.
+   * **Respuesta que recibes:** La lista de las últimas sentencias dictadas por los tribunales de Castilla y León sobre ese tema y si los despidos se declararon procedentes o improcedentes.
 
 3. **Analizar la doctrina del Tribunal Supremo sobre temas familiares**
    * **Tu prompt en lenguaje natural:** *"Dime qué dice el Tribunal Supremo sobre si los padres separados están obligados a seguir pagando la carrera universitaria a hijos mayores de 25 años que no muestran mucho interés en estudiar."*
@@ -189,10 +247,15 @@ Esta guía muestra cómo puedes hablarle al asistente en lenguaje natural y conv
 
 ## Pruebas y Verificación
 
-El proyecto incluye scripts en el directorio temporal o de scratchpad para pruebas de desarrollo rápidas:
-*   **Prueba de Scraper Directo:** `test_scraper.py` busca un término e intenta descargar el primer PDF.
-*   **Prueba de API REST e Integración SSE:** `test_api.py` verifica el estado, realiza una consulta y ejecuta la descarga del PDF a través del servidor FastAPI en ejecución.
-*   **Prueba de Cliente MCP Stdio:** `test_mcp_stdio_client.py` inicia el servidor MCP en un subproceso y realiza las llamadas JSON-RPC oficiales simulando un cliente real.
+El proyecto cuenta con suites automatizadas en `tests/` ejecutables con `pytest`:
+*   **Tests unitarios y de seguridad/API (offline, rápidos):**
+    ```bash
+    .venv/bin/pytest -v tests/test_scraper_unit.py tests/test_api_mcp.py
+    ```
+*   **Tests de integración real contra CENDOJ (end-to-end como usuario final):**
+    ```bash
+    .venv/bin/pytest -v tests/test_scraper.py tests/test_e2e_user_flows.py
+    ```
 
 ---
 

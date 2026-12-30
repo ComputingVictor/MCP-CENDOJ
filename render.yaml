@@ -1,0 +1,24 @@
+services:
+  - type: web
+    name: mcp-cendoj
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    plan: starter
+    region: frankfurt
+    healthCheckPath: /healthz
+    autoDeploy: true
+    envVars:
+      - key: CENDOJ_HEADLESS
+        value: "true"
+      - key: CENDOJ_MAX_CONCURRENCY
+        value: "1"
+      - key: CENDOJ_QUEUE_TIMEOUT_SECONDS
+        value: "60"
+      - key: CENDOJ_DATA_DIR
+        value: "/tmp/cendoj"
+      - key: LOG_LEVEL
+        value: "INFO"
+      # Opcional: activa protección con Bearer token / X-API-Key en /api/* y /mcp*
+      # - key: CENDOJ_API_KEY
+      #   sync: false
