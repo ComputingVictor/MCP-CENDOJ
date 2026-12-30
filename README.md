@@ -5,7 +5,33 @@
 
 Este proyecto proporciona una **API REST (FastAPI)** y un **Servidor MCP (Model Context Protocol)** para buscar y consultar sentencias y resoluciones judiciales del **CENDOJ** (Centro de Documentación Judicial de España).
 
-Dado que el CENDOJ no dispone de una API pública y protege sus búsquedas con Javascript interactivo y validaciones de autocompletado, este servicio utiliza **Playwright** para simular búsquedas reales de forma automatizada y robusta, devolviendo resultados limpios en formato JSON y abstrayendo la descarga y extracción de texto de los PDFs de sentencias.
+Dado que el CENDOJ no dispone de una API pública y protege sus búsquedas con Javascript interactivo, este servicio utiliza **Playwright** para simular búsquedas reales de forma automatizada y robusta, devolviendo resultados limpios en formato JSON y abstrayendo la descarga y extracción de texto de los PDFs de sentencias.
+
+---
+
+## Servidor en Producción (Render)
+
+El servidor está desplegado en **Render** y disponible en:
+
+*   **URL base:** [https://mcp-cendoj.onrender.com](https://mcp-cendoj.onrender.com)
+*   **MCP Streamable HTTP (recomendado):** `https://mcp-cendoj.onrender.com/mcp`
+*   **MCP SSE (legacy):** `https://mcp-cendoj.onrender.com/mcp/sse`
+*   **Documentación API REST (Swagger):** [https://mcp-cendoj.onrender.com/docs](https://mcp-cendoj.onrender.com/docs)
+*   **Estado / Health Check:** [https://mcp-cendoj.onrender.com/api/status](https://mcp-cendoj.onrender.com/api/status) · [https://mcp-cendoj.onrender.com/healthz](https://mcp-cendoj.onrender.com/healthz)
+
+Ejemplo de conexión directa desde clientes MCP compatibles con Streamable HTTP (Cursor, VS Code, Claude, MCP Inspector):
+```json
+{
+  "mcpServers": {
+    "cendoj-jurisprudencia": {
+      "url": "https://mcp-cendoj.onrender.com/mcp"
+    }
+  }
+}
+```
+
+> [!NOTE]
+> El portal oficial `poderjudicial.es` puede aplicar bloqueos **HTTP 403 Forbidden** a rangos de IP de proveedores cloud/datacenter (como los servidores de Render en Frankfurt). Si al consultar en la instancia cloud recibes un `HTTP 403`, se recomienda ejecutar el servidor en local o en un host con IP en España.
 
 ---
 
@@ -128,15 +154,16 @@ El servidor se iniciará en **http://localhost:8000** (o en el puerto definido p
 
 ## Despliegue en Producción en Render
 
-El repositorio incluye un [`Dockerfile`](Dockerfile), [`.dockerignore`](.dockerignore) y un Blueprint [`render.yaml`](render.yaml) listos para desplegar el servidor MCP + API REST en **Render** con Playwright y Chromium preinstalados.
+El repositorio incluye un [`Dockerfile`](Dockerfile), [`.dockerignore`](.dockerignore) y un Blueprint [`render.yaml`](render.yaml) listos para desplegar tu propia instancia del servidor MCP + API REST en **Render** con Playwright y Chromium preinstalados.
+
+[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/ComputingVictor/MCP-CENDOJ)
 
 ### Despliegue rápido con Blueprint (`render.yaml`)
 
-1. En tu panel de [Render](https://dashboard.render.com/), pulsa **New + > Blueprint**.
-2. Conecta tu repositorio `MCP-CENDOJ` de GitHub.
-3. Render detectará automáticamente [`render.yaml`](render.yaml) y creará el servicio web Docker `mcp-cendoj` en la región `frankfurt` (UE) con health check en `/healthz`.
-4. *(Recomendado en producción)* Añade la variable de entorno **`CENDOJ_API_KEY`** en el panel de Render para proteger `/api/*` y `/mcp*` mediante `Authorization: Bearer <tu-clave>` o `X-API-Key: <tu-clave>`.
-5. Una vez desplegado, verifica el servicio abriendo `https://<tu-servicio>.onrender.com/api/status`.
+1. Pulsa el botón **Deploy to Render** anterior (o en [dashboard.render.com](https://dashboard.render.com/) selecciona **New + > Blueprint** y conecta `ComputingVictor/MCP-CENDOJ`).
+2. Render detectará automáticamente [`render.yaml`](render.yaml) y creará el servicio web Docker `mcp-cendoj` en la región `frankfurt` (UE) con health check en `/healthz`.
+3. *(Recomendado si despliegas una instancia privada)* Añade la variable de entorno **`CENDOJ_API_KEY`** en el panel de Render para proteger `/api/*` y `/mcp*` mediante `Authorization: Bearer <tu-clave>` o `X-API-Key: <tu-clave>`.
+4. Una vez desplegado, verifica el servicio abriendo `https://mcp-cendoj.onrender.com/api/status` (o la URL que te asigne Render).
 
 ### Variables de entorno en producción
 
@@ -155,17 +182,17 @@ El repositorio incluye un [`Dockerfile`](Dockerfile), [`.dockerignore`](.dockeri
 ### Conectar clientes MCP al servidor desplegado en Render
 
 *   **Streamable HTTP (recomendado — Claude, Cursor, VS Code, MCP Inspector):**
-    *   URL: `https://<tu-servicio>.onrender.com/mcp`
+    *   URL: `https://mcp-cendoj.onrender.com/mcp`
     *   Cabecera opcional (si configuraste `CENDOJ_API_KEY`): `Authorization: Bearer <tu-clave>`
 *   **SSE (clientes legacy):**
-    *   URL: `https://<tu-servicio>.onrender.com/mcp/sse`
+    *   URL: `https://mcp-cendoj.onrender.com/mcp/sse`
 
-Ejemplo de configuración para Cursor / clientes compatibles con Streamable HTTP:
+Ejemplo de configuración para Cursor / clientes compatibles con Streamable HTTP (con `CENDOJ_API_KEY` activada):
 ```json
 {
   "mcpServers": {
     "cendoj-jurisprudencia": {
-      "url": "https://<tu-servicio>.onrender.com/mcp",
+      "url": "https://mcp-cendoj.onrender.com/mcp",
       "headers": {
         "Authorization": "Bearer TU_CENDOJ_API_KEY"
       }
